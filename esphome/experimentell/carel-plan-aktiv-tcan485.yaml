@@ -1,0 +1,580 @@
+# =====================================================================
+#  Wärmepumpe FV10EVI – pLAN-Teilnehmer auf LILYGO T-CAN485
+#  (RS485-Chip MAX13487: automatische Richtungsumschaltung, treibt beide
+#   Pegel aktiv -> sauberes Senden, im Gegensatz zum XY-485)
+#  Ersetzt warmepumpe-carel.yaml auf dem ESP "waermepumpe-plan"
+#  (gleicher Name, gleiche IP, alle bisherigen Sensoren bleiben).
+#
+#  Pins T-CAN485 (laut LilyGO-Beispielcode – beim Auspacken mit Aufdruck/
+#  Schaltplan gegenprüfen!):
+#    RS485 TX = GPIO22, RX = GPIO21
+#    GPIO16 = 5-V-Wandler EIN (versorgt den RS485-Chip)
+#    GPIO17 = RS485 EN, GPIO19 = RS485 SE  (beide HIGH wie im Beispielcode)
+#  Anschluss: Klemme A/B des T-CAN485 an die grüne Display-Klemme parallel:
+#    zuerst A -> "+" , B -> "-" , GND -> "○"   (kommen keine Werte: A/B tauschen)
+#    G/G0 (orange) NICHT anschließen. Versorgung über USB-C.
+#    120-Ω-Abschluss am T-CAN485 (falls Lötbrücke/Schalter) NICHT aktivieren.
+#
+#  NEU:
+#   - Schalter "pLAN senden (Test)"  – Standard AUS = reines Mithören wie bisher
+#   - Schalter "Sollwerte schreiben erlaubt" – Standard AUS
+#   - Taste "Sollwerte lesen", Zahlenfelder Heiz-/WW-/Kühlsollwert
+#   - Text "pLAN Teilnehmer-Status"
+#
+#  Ablauf mit Schalter EIN:
+#   1. Regler lädt alle ~10 s jede freie Adresse ein (12-Byte-Scan).
+#      Kommt die Einladung an Adresse 0x10 (16), antwortet der ESP mit seiner
+#      Knotentabelle (Maske + Bit 16), genau wie das Display beim Neustart.
+#   2. Sobald der Regler uns den Token schickt (10 01 01 xx):
+#        Auftrag in der Warteschlange -> Datenrahmen (FC03/FC06) senden
+#        sonst Token an den nächsten Teilnehmer im Ring weitergeben
+#   3. ACK an uns (10 03 xx) -> Token weitergeben
+#      Antwort an uns (Datenrahmen) -> ACK zurück, Werte übernehmen
+#  Alles was Adresse 0x10 betrifft wird mit "P16" im Log ausgegeben.
+#  Notbremse: Schalter AUS -> ESP sendet sofort nichts mehr.
+# =====================================================================
+
+esphome:
+  name: waermepumpe-plan
+  friendly_name: Wärmepumpe pLAN
+  on_boot:
+    priority: -100
+    then:
+      - switch.turn_on: t_5v_en
+      - switch.turn_on: t_rs485_en
+      - switch.turn_on: t_rs485_se
+      - lambda: |-
+          // Hauptschleife ohne Pause laufen lassen -> schnelle Antwort auf Token
+          static esphome::HighFrequencyLoopRequester hf;
+          hf.start();
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+  level: DEBUG
+  baud_rate: 0
+  logs:
+    sensor: INFO
+    binary_sensor: INFO
+    number: INFO
+    text_sensor: INFO
+
+api:
+  encryption:
+    key: !secret api_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "WP-pLAN Fallback"
+    password: !secret ap_password
+
+captive_portal:
+
+globals:
+  - id: last_ok_ms
+    type: uint32_t
+    initial_value: '0'
+  - id: txq                 # Aufträge: (fc << 32) | (reg << 16) | wert/anzahl
+    type: std::vector<uint64_t>
+  - id: joined              # wir haben auf die Einladung geantwortet
+    type: bool
+    initial_value: 'false'
+  - id: in_table            # Regler führt Adresse 16 in seiner Maske
+    type: bool
+    initial_value: 'false'
+  - id: net_mask            # zuletzt gesehene Maske des Reglers
+    type: uint32_t
+    initial_value: '0x80000001'
+  - id: tok_cnt
+    type: uint32_t
+    initial_value: '0'
+  - id: await_ms            # 0 = nichts offen, sonst Sendezeitpunkt
+    type: uint32_t
+    initial_value: '0'
+  - id: pend_fc
+    type: uint8_t
+    initial_value: '0'
+  - id: pend_start
+    type: uint16_t
+    initial_value: '0'
+  - id: pend_qty
+    type: uint16_t
+    initial_value: '0'
+  - id: my_seq
+    type: uint16_t
+    initial_value: '0x1000'
+  - id: act_ms              # Zeitpunkt Einschalten "pLAN senden"
+    type: uint32_t
+    initial_value: '0'
+  - id: last_tx_ms          # letzter eigener Sendevorgang
+    type: uint32_t
+    initial_value: '0'
+  - id: last_disp_ms        # letzter Rahmen vom Display (0x20)
+    type: uint32_t
+    initial_value: '0'
+
+uart:
+  id: plan
+  tx_pin: GPIO22
+  rx_pin: GPIO21
+  baud_rate: 62500
+  data_bits: 8
+  parity: EVEN
+  stop_bits: 1
+  rx_buffer_size: 4096
+  debug:
+    direction: RX
+    dummy_receiver: true
+    after:
+      timeout: 1ms
+      bytes: 128
+    sequence:
+      - lambda: |-
+          const uint8_t ME = 0x10;           // unsere pLAN-Adresse (16)
+          static std::vector<uint8_t> buf;
+          static uint8_t req_fc = 0;
+          static uint16_t req_start = 0, req_qty = 0;
+          static std::vector<uint32_t> seen;
+
+          buf.insert(buf.end(), bytes.begin(), bytes.end());
+          if (buf.size() > 2048) buf.clear();
+
+          auto crc16 = [](const uint8_t *d, size_t n) -> uint16_t {
+            uint16_t c = 0xFFFF;
+            for (size_t i = 0; i < n; i++) {
+              c ^= d[i];
+              for (int b = 0; b < 8; b++) c = (c & 1) ? (c >> 1) ^ 0xA001 : (c >> 1);
+            }
+            return c;
+          };
+          auto hex = [](const uint8_t *d, size_t n) -> std::string {
+            std::string h; char t[4];
+            for (size_t i = 0; i < n && i < 120; i++) { snprintf(t, sizeof(t), "%02X ", d[i]); h += t; }
+            return h;
+          };
+          auto active = [&]() -> bool { return id(sw_active).state; };
+          auto send = [&](const std::vector<uint8_t> &f, const char *what) {
+            // Display antwortet erst ~3 ms nach Rahmenende -> gleiche Pause einhalten
+            delayMicroseconds(2000);
+            id(plan).write_array(f.data(), f.size());
+            id(last_tx_ms) = millis();
+            ESP_LOGW("P16", "TX %s: %s", what, hex(f.data(), f.size()).c_str());
+          };
+          auto tok4 = [&](uint8_t dst, uint8_t typ, const char *what) {
+            std::vector<uint8_t> f = {dst, typ, ME, 0};
+            f[3] = (uint8_t) (0xFF - ((dst + typ + ME) & 0xFF));
+            send(f, what);
+          };
+          auto next_node = [&]() -> uint8_t {
+            uint32_t m = id(net_mask) | (1u << (ME - 1));
+            for (int i = 1; i <= 32; i++) {
+              int b = ((ME - 1) + i) % 32;
+              if ((m >> b) & 1u) return (uint8_t) (b + 1);
+            }
+            return 0x01;
+          };
+          auto pass_token = [&]() { tok4(next_node(), 0x01, "Token weiter"); };
+
+          auto publish = [&](uint16_t reg, int16_t v) {
+            float t = v / 10.0f;
+            switch (reg) {
+              case 188: id(p_ruecklauf).publish_state(t); break;
+              case 189: id(p_vorlauf).publish_state(t); break;
+              case 190: id(p_aussen).publish_state(t); break;
+              case 191: id(p_heissgas).publish_state(t); break;
+              case 192: id(p_sauggas).publish_state(t); break;
+              case 193: id(p_hochdruck).publish_state(t); break;
+              case 194: id(p_niederdruck).publish_state(t); break;
+              case 195: id(p_ww).publish_state(t); break;
+              case 196: id(p_verdampfer).publish_state(t); break;
+              case 198: id(p_pumpe).publish_state(t); break;
+              case 203: id(p_komp_anf).publish_state(t); break;
+              case 205: id(p_drehzahl).publish_state(t); break;
+              case 211: id(p_ueberhitzung).publish_state(t); break;
+              case 212: id(p_modus).publish_state(v); break;
+              case 217: id(p_status).publish_state(v); break;
+              case 1:   id(p_heiz_soll).publish_state(t); break;
+              case 2:   id(p_kuehl_soll).publish_state(t); break;
+              case 3:   id(p_ww_soll).publish_state(t); break;
+              default: break;
+            }
+          };
+
+          static std::vector<uint8_t> junk;
+          auto flush_junk = [&]() {
+            if (junk.size() >= 3)
+              ESP_LOGW("plan", "UNBEKANNT (%u Byte): %s", (unsigned) junk.size(), hex(junk.data(), junk.size()).c_str());
+            junk.clear();
+          };
+          auto drop1 = [&]() { junk.push_back(buf[0]); buf.erase(buf.begin()); if (junk.size() > 300) flush_junk(); };
+          // Mitschnitt aller Rahmen während des Testfensters (+5 s danach)
+          auto tracing = [&]() -> bool { return id(act_ms) != 0 && millis() - id(act_ms) < 40000; };
+          auto trace = [&](const char *k, size_t n) {
+            if (tracing())
+              ESP_LOGI("TRACE", "+%5u %s %s", (unsigned) (millis() - id(act_ms)), k, hex(buf.data(), n).c_str());
+          };
+
+          while (buf.size() >= 4) {
+            if (buf[1] != 0x6E) {
+              // ---------- 4-Byte Token / ACK ----------
+              if (((buf[0] + buf[1] + buf[2] + buf[3]) & 0xFF) == 0xFF) {
+                flush_junk();
+                uint8_t dst = buf[0], typ = buf[1], src = buf[2];
+                // normale Token 01<->20 nur kurz nach eigenem Senden mitschreiben
+                // (sonst läuft das ESPHome-Log über und der Anfang fehlt)
+                {
+                  bool std_t = (typ == 0x01 || typ == 0x03) &&
+                               ((dst == 0x01 && src == 0x20) || (dst == 0x20 && src == 0x01));
+                  if (!std_t || (id(last_tx_ms) && millis() - id(last_tx_ms) < 300)) trace("TOK", 4);
+                }
+                if (src == 0x20) id(last_disp_ms) = millis();
+                if (src == ME) {
+                  ESP_LOGD("P16", "Echo eigener Rahmen: %s", hex(buf.data(), 4).c_str());
+                } else if (dst == ME) {
+                  ESP_LOGW("P16", "RX an uns: %s", hex(buf.data(), 4).c_str());
+                  if (active()) {
+                    if (typ == 0x01) {
+                      // Token für uns
+                      id(tok_cnt)++;
+                      if (!id(txq).empty() && id(await_ms) == 0) {
+                        uint64_t j = id(txq).front();
+                        id(txq).erase(id(txq).begin());
+                        uint8_t fc = (j >> 32) & 0xFF;
+                        uint16_t reg = (j >> 16) & 0xFFFF, val = j & 0xFFFF;
+                        uint16_t sq = id(my_seq)++;
+                        std::vector<uint8_t> f = {0x01, 0x6E, 0x00, 0x0F, ME,
+                                                  0x01, fc, (uint8_t) (reg >> 8), (uint8_t) reg,
+                                                  (uint8_t) (val >> 8), (uint8_t) val,
+                                                  (uint8_t) (sq >> 8), (uint8_t) sq};
+                        uint16_t c = crc16(f.data(), f.size());
+                        f.push_back(c & 0xFF); f.push_back(c >> 8);
+                        id(pend_fc) = fc; id(pend_start) = reg; id(pend_qty) = val;
+                        id(await_ms) = millis();
+                        send(f, fc == 0x06 ? "SCHREIBEN" : "LESEN");
+                      } else {
+                        pass_token();
+                      }
+                    } else if (typ == 0x03) {
+                      // ACK für unseren Datenrahmen -> Token weitergeben
+                      pass_token();
+                    }
+                  }
+                } else {
+                  bool std_tok = (typ == 0x01 || typ == 0x03) &&
+                                 ((dst == 0x01 && src == 0x20) || (dst == 0x20 && src == 0x01));
+                  if (!std_tok) ESP_LOGW("plan", "TOKEN neu: %s", hex(buf.data(), 4).c_str());
+                }
+                buf.erase(buf.begin(), buf.begin() + 4);
+              } else if (buf[1] == 0x02 && buf.size() >= 12 && [&]() {
+                           uint8_t sm = 0; for (int i = 0; i < 12; i++) sm += buf[i]; return sm == 0xFF; }()) {
+                // ---------- 12-Byte Knotentabelle / Einladung ----------
+                flush_junk();
+                uint8_t dst = buf[0], src = buf[2];
+                if (dst == ME || src != 0x01 || buf[3] != 0x80 || buf[6] != 0x01 ||
+                    (id(last_tx_ms) && millis() - id(last_tx_ms) < 1000)) trace("TAB", 12);
+                uint32_t mask = ((uint32_t) buf[3] << 24) | ((uint32_t) buf[4] << 16) | ((uint32_t) buf[5] << 8) | buf[6];
+                if (src == 0x01) {
+                  id(net_mask) = mask;
+                  bool it = (mask >> (ME - 1)) & 1u;
+                  if (it != id(in_table)) {
+                    id(in_table) = it;
+                    if (it) ESP_LOGW("P16", "Regler führt Adresse 16 jetzt in seiner Tabelle (Maske %08X)", (unsigned) mask);
+                    else    ESP_LOGW("P16", "Adresse 16 nicht mehr in der Tabelle (Maske %08X)", (unsigned) mask);
+                  }
+                }
+                static const uint8_t scan_tpl[10] = {0x02, 0x01, 0x80, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00};
+                if (dst == ME || src == ME) {
+                  ESP_LOGW("P16", "12-BYTE %s: %s", src == ME ? "Echo" : "an uns", hex(buf.data(), 12).c_str());
+                } else if (memcmp(&buf[1], scan_tpl, 10) != 0) {
+                  ESP_LOGD("plan", "12-BYTE: %s", hex(buf.data(), 12).c_str());
+                }
+                if (dst == ME && src == 0x01 && active()) {
+                  // Einladung -> Tabelle UNVERÄNDERT zurückspiegeln (genau wie das Display:
+                  //   20 02 01 80000001 ... -> 01 02 20 80000001 ...)
+                  uint32_t m = mask;
+                  std::vector<uint8_t> f = {0x01, 0x02, ME,
+                                            (uint8_t) (m >> 24), (uint8_t) (m >> 16), (uint8_t) (m >> 8), (uint8_t) m,
+                                            0, 0, 0, 0, 0};
+                  uint8_t s = 0; for (int i = 0; i < 11; i++) s += f[i];
+                  f[11] = (uint8_t) (0xFF - s);
+                  send(f, "Anmeldung");
+                  id(joined) = true;
+                }
+                buf.erase(buf.begin(), buf.begin() + 12);
+              } else {
+                drop1();
+              }
+              continue;
+            }
+
+            // ---------- Datenrahmen 0x6E ----------
+            uint16_t len = (buf[2] << 8) | buf[3];
+            if (len < 11 || len > 300) { drop1(); continue; }
+            if (buf.size() < len) break;
+            uint16_t rx = buf[len - 2] | (buf[len - 1] << 8);
+            if (crc16(buf.data(), len - 2) != rx) { drop1(); continue; }
+            flush_junk();
+
+            uint8_t dst = buf[0], src = buf[4];
+            if (id(last_tx_ms) && millis() - id(last_tx_ms) < 1000) trace("DAT", len < 16 ? len : 16);
+            if (src == 0x20) id(last_disp_ms) = millis();
+            const uint8_t *p = &buf[5];
+            size_t plen = len - 5 - 4;
+            id(last_ok_ms) = millis();
+
+            if (src == ME) {
+              ESP_LOGD("P16", "Echo eigener Datenrahmen");
+            } else if (dst == ME) {
+              ESP_LOGW("P16", "DATEN an uns: %s", hex(buf.data(), len).c_str());
+              if (active()) tok4(src, 0x03, "ACK");
+              uint8_t fc = plen >= 2 ? p[1] : 0;
+              if (fc == 0x03 && id(pend_fc) == 0x03 && plen >= 3) {
+                uint8_t n = p[2] / 2;
+                for (uint8_t i = 0; i < n && 3 + 2 * i + 1 < plen; i++) {
+                  int16_t v = (p[3 + 2 * i] << 8) | p[4 + 2 * i];
+                  ESP_LOGW("P16", "  Reg %u = %d", id(pend_start) + i, v);
+                  publish(id(pend_start) + i, v);
+                }
+              } else if (fc == 0x06 && plen >= 6) {
+                uint16_t r = (p[2] << 8) | p[3];
+                int16_t v = (p[4] << 8) | p[5];
+                ESP_LOGW("P16", "  Schreiben bestätigt: Reg %u = %d", r, v);
+                publish(r, v);
+              } else if (fc & 0x80) {
+                ESP_LOGE("P16", "  Regler meldet Fehler: FC%02X Code %u", fc, plen >= 3 ? p[2] : 0);
+              }
+              id(await_ms) = 0;
+            } else if (src == 0x20 && dst == 0x01 && plen >= 6) {
+              req_fc = p[1];
+              req_start = (p[2] << 8) | p[3];
+              req_qty = (p[4] << 8) | p[5];
+              uint32_t key = (req_fc << 24) | (req_start << 8) | (req_qty & 0xFF);
+              if (std::find(seen.begin(), seen.end(), key) == seen.end() && seen.size() < 64) {
+                seen.push_back(key);
+                ESP_LOGI("plan", "Neue Anfrage: FC%02X ab %u, Anzahl %u", req_fc, req_start, req_qty);
+              }
+              if (req_fc == 0x06) {
+                int16_t wv = (int16_t) ((p[4] << 8) | p[5]);
+                ESP_LOGW("plan", "SCHREIBEN vom Display: Reg %u = %d", req_start, wv);
+                publish(req_start, wv);
+              }
+            } else if (src == 0x01 && dst == 0x20 && plen >= 3) {
+              uint8_t fc = p[1];
+              if (fc == 0x03 && fc == req_fc) {
+                uint8_t n = p[2] / 2;
+                for (uint8_t i = 0; i < n && 3 + 2 * i + 1 < plen; i++) {
+                  int16_t v = (p[3 + 2 * i] << 8) | p[4 + 2 * i];
+                  publish(req_start + i, v);
+                }
+              }
+            } else {
+              ESP_LOGW("plan", "RAHMEN %02X->%02X: %s", src, dst, hex(buf.data(), len).c_str());
+            }
+            buf.erase(buf.begin(), buf.begin() + len);
+          }
+
+script:
+  - id: enqueue
+    mode: queued
+    parameters:
+      fc: int
+      reg: int
+      val: int
+    then:
+      - lambda: |-
+          if (!id(sw_active).state) { ESP_LOGW("P16", "pLAN senden ist AUS – Auftrag verworfen"); return; }
+          if (id(txq).size() >= 8) { ESP_LOGW("P16", "Warteschlange voll"); return; }
+          id(txq).push_back(((uint64_t) (fc & 0xFF) << 32) | ((uint64_t) (reg & 0xFFFF) << 16) | (uint16_t) val);
+          ESP_LOGW("P16", "Auftrag: FC%02X Reg %d Wert/Anzahl %d (Warteschlange %u)", fc, reg, val, (unsigned) id(txq).size());
+
+interval:
+  - interval: 10s
+    then:
+      - lambda: |-
+          bool ok = id(last_ok_ms) != 0 && (millis() - id(last_ok_ms)) < 30000;
+          id(p_verbindung).publish_state(ok);
+  - interval: 1s
+    then:
+      - lambda: |-
+          // Sicherheitsabschaltung: max. 30 s senden, oder Display 3 s stumm
+          if (id(sw_active).state) {
+            uint32_t t = millis() - id(act_ms);
+            if (t > 30000) {
+              ESP_LOGE("P16", "Testfenster 30 s vorbei -> senden AUS");
+              id(sw_active).turn_off();
+            } else if (t > 3000 && millis() - id(last_disp_ms) > 3000) {
+              ESP_LOGE("P16", "Display seit 3 s stumm -> senden AUS (Notbremse)");
+              id(sw_active).turn_off();
+            }
+          }
+          if (id(await_ms) && millis() - id(await_ms) > 5000) {
+            ESP_LOGE("P16", "Keine Antwort auf FC%02X Reg %u innerhalb 5 s", id(pend_fc), id(pend_start));
+            id(await_ms) = 0;
+          }
+          std::string s;
+          if (!id(sw_active).state) s = "nur mithören";
+          else if (!id(joined)) s = "warte auf Einladung (Adresse 16)";
+          else if (!id(in_table)) s = "angemeldet, Regler hat uns noch nicht übernommen";
+          else if (id(tok_cnt) == 0) s = "in Tabelle, noch kein Token";
+          else s = "aktiv – Token " + std::to_string(id(tok_cnt)) + "x erhalten";
+          if (id(p16_status).state != s) id(p16_status).publish_state(s);
+
+switch:
+  # ---- T-CAN485 Steuerpins (in HA unter Konfiguration schaltbar, falls
+  #      nach dem Aufbau keine Werte kommen -> EN/SE testweise umschalten) ----
+  - platform: gpio
+    id: t_5v_en
+    pin: GPIO16
+    name: "T-CAN485 5V EIN"
+    restore_mode: ALWAYS_ON
+    entity_category: config
+  - platform: gpio
+    id: t_rs485_en
+    pin: GPIO17
+    name: "T-CAN485 RS485 EN"
+    restore_mode: ALWAYS_ON
+    entity_category: config
+  - platform: gpio
+    id: t_rs485_se
+    pin: GPIO19
+    name: "T-CAN485 RS485 SE"
+    restore_mode: ALWAYS_ON
+    entity_category: config
+  - platform: template
+    id: sw_active
+    name: "pLAN senden (Test)"
+    icon: mdi:transmission-tower-export
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+    entity_category: config
+    on_turn_on:
+      - lambda: |-
+          id(act_ms) = millis(); id(last_disp_ms) = millis();
+          ESP_LOGW("P16", "pLAN senden EIN – Testfenster 30 s, Mitschnitt läuft");
+    on_turn_off:
+      - lambda: |-
+          id(joined) = false; id(txq).clear(); id(await_ms) = 0; id(tok_cnt) = 0;
+  - platform: template
+    id: sw_write
+    name: "Sollwerte schreiben erlaubt"
+    icon: mdi:lock-open-variant
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+    entity_category: config
+
+button:
+  - platform: template
+    name: "Sollwerte lesen"
+    icon: mdi:download
+    on_press:
+      - script.execute: { id: enqueue, fc: 3, reg: 1, val: 3 }
+
+number:
+  - platform: template
+    id: n_heiz
+    name: "Heizsollwert setzen"
+    unit_of_measurement: "°C"
+    min_value: 20
+    max_value: 55
+    step: 0.5
+    mode: box
+    update_interval: 5s
+    lambda: return id(p_heiz_soll).state;
+    set_action:
+      - if:
+          condition: { switch.is_on: sw_write }
+          then:
+            - script.execute: { id: enqueue, fc: 6, reg: 1, val: !lambda 'return (int) lroundf(x * 10);' }
+            - script.execute: { id: enqueue, fc: 3, reg: 1, val: 3 }
+          else:
+            - logger.log: { level: WARN, tag: P16, format: "Schreiben gesperrt – Schalter 'Sollwerte schreiben erlaubt' ist AUS" }
+  - platform: template
+    id: n_ww
+    name: "WW-Sollwert setzen"
+    unit_of_measurement: "°C"
+    min_value: 10
+    max_value: 60
+    step: 0.5
+    mode: box
+    update_interval: 5s
+    lambda: return id(p_ww_soll).state;
+    set_action:
+      - if:
+          condition: { switch.is_on: sw_write }
+          then:
+            - script.execute: { id: enqueue, fc: 6, reg: 3, val: !lambda 'return (int) lroundf(x * 10);' }
+            - script.execute: { id: enqueue, fc: 3, reg: 1, val: 3 }
+          else:
+            - logger.log: { level: WARN, tag: P16, format: "Schreiben gesperrt – Schalter 'Sollwerte schreiben erlaubt' ist AUS" }
+  - platform: template
+    id: n_kuehl
+    name: "Kühlsollwert setzen"
+    unit_of_measurement: "°C"
+    min_value: 7
+    max_value: 25
+    step: 0.5
+    mode: box
+    update_interval: 5s
+    lambda: return id(p_kuehl_soll).state;
+    set_action:
+      - if:
+          condition: { switch.is_on: sw_write }
+          then:
+            - script.execute: { id: enqueue, fc: 6, reg: 2, val: !lambda 'return (int) lroundf(x * 10);' }
+            - script.execute: { id: enqueue, fc: 3, reg: 1, val: 3 }
+          else:
+            - logger.log: { level: WARN, tag: P16, format: "Schreiben gesperrt – Schalter 'Sollwerte schreiben erlaubt' ist AUS" }
+
+text_sensor:
+  - platform: template
+    id: p16_status
+    name: "pLAN Teilnehmer-Status"
+    icon: mdi:lan-connect
+    entity_category: diagnostic
+    update_interval: never
+
+binary_sensor:
+  - platform: template
+    id: p_verbindung
+    name: "pLAN Verbindung"
+    device_class: connectivity
+    entity_category: diagnostic
+
+sensor:
+  - platform: wifi_signal
+    name: "WLAN Signal"
+    update_interval: 60s
+    entity_category: diagnostic
+
+  # ---- Temperaturen (Register 188–196, Wert/10) ----
+  - { platform: template, id: p_ruecklauf,  name: "Rücklauf (B1)",     unit_of_measurement: "°C", device_class: temperature, state_class: measurement, accuracy_decimals: 1, update_interval: never, filters: [ { throttle_average: 30s } ] }
+  - { platform: template, id: p_vorlauf,    name: "Vorlauf (B2)",      unit_of_measurement: "°C", device_class: temperature, state_class: measurement, accuracy_decimals: 1, update_interval: never, filters: [ { throttle_average: 30s } ] }
+  - { platform: template, id: p_aussen,     name: "Außentemperatur (B3)", unit_of_measurement: "°C", device_class: temperature, state_class: measurement, accuracy_decimals: 1, update_interval: never, filters: [ { throttle_average: 30s } ] }
+  - { platform: template, id: p_heissgas,   name: "Heißgas (B4)",      unit_of_measurement: "°C", device_class: temperature, state_class: measurement, accuracy_decimals: 1, update_interval: never, filters: [ { throttle_average: 30s } ] }
+  - { platform: template, id: p_sauggas,    name: "Sauggas (B5)",      unit_of_measurement: "°C", device_class: temperature, state_class: measurement, accuracy_decimals: 1, update_interval: never, filters: [ { throttle_average: 30s } ] }
+  - { platform: template, id: p_hochdruck,  name: "Hochdruck (B6)",    unit_of_measurement: "bar", device_class: pressure, state_class: measurement, accuracy_decimals: 1, update_interval: never, filters: [ { throttle_average: 30s } ] }
+  - { platform: template, id: p_niederdruck, name: "Niederdruck (B7)", unit_of_measurement: "bar", device_class: pressure, state_class: measurement, accuracy_decimals: 1, update_interval: never, filters: [ { throttle_average: 30s } ] }
+  - { platform: template, id: p_ww,         name: "Warmwasser (B8)",   unit_of_measurement: "°C", device_class: temperature, state_class: measurement, accuracy_decimals: 1, update_interval: never, filters: [ { throttle_average: 30s } ] }
+  - { platform: template, id: p_verdampfer, name: "Verdampfer (B9)",   unit_of_measurement: "°C", device_class: temperature, state_class: measurement, accuracy_decimals: 1, update_interval: never, filters: [ { throttle_average: 30s } ] }
+
+  # ---- Betrieb ----
+  - { platform: template, id: p_pumpe,       name: "Pumpenleistung",   unit_of_measurement: "%", state_class: measurement, accuracy_decimals: 1, update_interval: never, filters: [ { throttle_average: 30s } ] }
+  - { platform: template, id: p_drehzahl,    name: "Kompressor Drehzahl", unit_of_measurement: "rps", state_class: measurement, accuracy_decimals: 1, update_interval: never, filters: [ { throttle_average: 30s } ] }
+  - { platform: template, id: p_komp_anf,    name: "Kompressor Anforderung", unit_of_measurement: "%", state_class: measurement, accuracy_decimals: 1, update_interval: never, filters: [ { throttle_average: 30s } ] }
+  - { platform: template, id: p_ueberhitzung, name: "Saug-Überhitzung", unit_of_measurement: "K", state_class: measurement, accuracy_decimals: 1, update_interval: never, filters: [ { throttle_average: 30s } ] }
+  - { platform: template, id: p_modus,       name: "Betriebsart (roh)", accuracy_decimals: 0, update_interval: never, filters: [ { throttle: 30s } ] }
+  - { platform: template, id: p_status,      name: "Gerätestatus (roh)", accuracy_decimals: 0, update_interval: never, filters: [ { throttle: 30s } ] }
+
+  # ---- Sollwerte ----
+  - { platform: template, id: p_heiz_soll,  name: "Heizsollwert",  unit_of_measurement: "°C", device_class: temperature, accuracy_decimals: 1, update_interval: never, filters: [ { or: [ { throttle: 300s }, { delta: 0.05 } ] } ] }
+  - { platform: template, id: p_kuehl_soll, name: "Kühlsollwert",  unit_of_measurement: "°C", device_class: temperature, accuracy_decimals: 1, update_interval: never, filters: [ { or: [ { throttle: 300s }, { delta: 0.05 } ] } ] }
+  - { platform: template, id: p_ww_soll,    name: "WW-Sollwert",   unit_of_measurement: "°C", device_class: temperature, accuracy_decimals: 1, update_interval: never, filters: [ { or: [ { throttle: 300s }, { delta: 0.05 } ] } ] }
