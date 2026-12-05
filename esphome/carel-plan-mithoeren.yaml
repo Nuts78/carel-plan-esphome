@@ -12,7 +12,8 @@
 #
 #  XY-485 an der grünen Display-Klemme (parallel):
 #    B- -> "+"   A+ -> "-"   Earth -> "○"   (G/G0 NICHT anschließen)
-#  ESP:  3V3 -> VCC, GND -> GND, GPIO17 -> TXD, GPIO16 -> RXD
+#  ESP:  3V3 -> VCC, GND -> GND, GPIO16 -> RXD (TXD bleibt frei)
+#  GND: EIN gemeinsamer Sternpunkt am Display-"○" (siehe README, EMV)
 #  Es wird nie gesendet.
 # =====================================================================
 
@@ -56,8 +57,7 @@ globals:
 
 uart:
   id: plan
-  tx_pin: GPIO17
-  rx_pin: GPIO16
+  rx_pin: GPIO16           # absichtlich KEIN tx_pin: ein Mithörer darf beim Booten nichts auf den Bus geben
   baud_rate: 62500
   data_bits: 8
   parity: EVEN

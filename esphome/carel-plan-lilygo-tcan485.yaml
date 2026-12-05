@@ -1,0 +1,1326 @@
+# =====================================================================
+#  Carel pLAN-Teilnehmer auf LILYGO T-CAN485  –  Mithören + selbst lesen
+#  Getestet an Firevision FV10EVI (Carel c.pCO mini, Display pGDx)
+#
+#  Hardware : LILYGO T-CAN485 ("XY_32_CAN+RS485 V1.2", ESP32, MAX13487E)
+#
+#  Funktion
+#   1. Mithören (immer): Verkehr Display (0x20) <-> Regler (0x01),
+#      Antworten des Reglers (Modbus over pLAN) -> Register -> Sensoren.
+#   2. Senden (nur wenn "pLAN senden (Test)" EIN, sonst stumm):
+#      als Adresse 0x10 anmelden, Token zurückgeben, optional selbst lesen.
+#      Schaltet nach 30 s selbst ab (außer "Dauerbetrieb").
+#      Notbremse: Bus > 500 ms still, zu viele Störbytes/s, Regler-Suchlauf.
+#
+#  ERPROBT: Mithören, Anmelden als 0x10, selbst lesen (FC03/FC02).
+#  Diese Datei SCHREIBT NICHT. Schreiben per FC06 ist erfolgreich getestet
+#  (siehe README); die Firmware dafür folgt als eigene Datei.
+#
+#  ACHTUNG Dauerbetrieb: Bleibt das Board dauerhaft angemeldet, kann ein
+#  Display, das neu startet, sich nicht mehr beim Regler anmelden
+#  ("Controller Offline", Display-Log Err:99 Node:1). Senden daher nur
+#  kurzzeitig (30-s-Modus) verwenden. Details: README, "Bekannte Probleme".
+#
+#  pLAN: 62 500 Baud, 8 Daten + 9. Bit + 1 Stop. Das 9. Bit ist eine
+#  Adressmarke (1 nur im ersten Byte eines Rahmens). Der UART empfängt nur
+#  (9. Bit als "Parität" gelesen), gesendet wird bitgenau per RMT an GPIO22.
+#
+#  Anschluss parallel an der grünen Klemme am Display:
+#   Display "+" (gelb) -> RS485 "B"
+#   Display "−" (weiß) -> RS485 "A"
+#   Display "○"        -> RS485 GND   (GND MUSS mit, sonst Störungen)
+#   120-Ω-Abschluss am Board NICHT aktiv.
+#
+#  EMV: Ohne gemeinsamen GND-Sternpunkt (Display "○", Board-GND, ggf.
+#  weitere Mithörer – EIN Punkt, keine zweite Masse über Netzteil/Gehäuse)
+#  kamen ab ca. 60 rps Kompressordrehzahl (Inverter) massenhaft Störbytes.
+#  Mit Sternpunkt: 0 Störbytes bis 75 rps. Kontrolle über
+#  "pLAN Störbytes pro s" / "pLAN Störanteil".
+#
+#  Registernummern = Carel-Tag minus 400000 (z. B. 1_CW_InTemp 400188 -> 188)
+#
+#  Entitätsnamen nicht nachträglich umbenennen: ESPHome bildet die
+#  unique_id aus dem Namen – ein neuer Name = neue Entität in HA.
+# =====================================================================
+
+substitutions:
+  name: carel-plan-tcan
+  friendly: pLAN LILYGO T-CAN485
+  my_addr: "0x10"          # eigene pLAN-Adresse beim Senden (16)
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly}
+  comment: "Carel pLAN-Teilnehmer (LILYGO T-CAN485)"
+  on_boot:
+    priority: -100
+    then:
+      # Hauptschleife jede ms statt alle 16 ms -> schnelle Antwort am pLAN
+      - lambda: 'App.set_loop_interval(1);'
+      # RS485-Baustein erst einschalten, wenn der RMT-Sender (GPIO22) sicher
+      # auf Ruhepegel steht – sonst zieht er beim Booten/OTA den Bus ~10 s
+      # auf "0" -> Display "Controller Offline".
+      - delay: 500ms
+      - switch.turn_on: rs485_se
+      - switch.turn_on: rs485_en
+  # Vor Neustart/OTA zuerst Senden und dann den RS485-Baustein abschalten,
+  # sonst blockiert er beim Herunterfahren kurz den Bus ("Controller Offline").
+  on_shutdown:
+    then:
+      - switch.turn_off: plan_send
+      - switch.turn_off: rs485_en
+      - switch.turn_off: rs485_se
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+  level: DEBUG
+  baud_rate: 115200
+  logs:
+    sensor: INFO
+    binary_sensor: INFO
+
+api:
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "pLAN LILYGO Fallback"
+
+captive_portal:
+
+# =====================================================================
+#  Speicher
+# =====================================================================
+globals:
+  # --- Registerabbild (INT16_MIN / 2 = noch unbekannt) ---
+  - { id: hreg, type: 'std::vector<int16_t>', initial_value: 'std::vector<int16_t>(520, INT16_MIN)' }
+  - { id: dinp, type: 'std::vector<uint8_t>', initial_value: 'std::vector<uint8_t>(260, 2)' }
+  - { id: coil, type: 'std::vector<uint8_t>', initial_value: 'std::vector<uint8_t>(260, 2)' }
+  # --- zuletzt gesehene Display-Anfrage ---
+  - { id: req_seq,   type: int, initial_value: '-1' }
+  - { id: req_fc,    type: int, initial_value: '0' }
+  - { id: req_start, type: int, initial_value: '0' }
+  - { id: req_qty,   type: int, initial_value: '0' }
+  # --- Empfangsstatistik ---
+  - { id: cnt_bytes,  type: uint32_t, initial_value: '0' }
+  - { id: cnt_ok,     type: uint32_t, initial_value: '0' }
+  - { id: cnt_err,    type: uint32_t, initial_value: '0' }
+  - { id: cnt_junk,   type: uint32_t, initial_value: '0' }
+  - { id: last_ok_ms, type: uint32_t, initial_value: '0' }
+  - { id: last_rx_ms, type: uint32_t, initial_value: '0' }
+  - { id: led_prev_bytes, type: uint32_t, initial_value: '0' }
+  # --- Raten (alle 10 s berechnet) ---
+  - { id: r_prev_ok,    type: uint32_t, initial_value: '0' }
+  - { id: r_prev_err,   type: uint32_t, initial_value: '0' }
+  - { id: r_prev_junk,  type: uint32_t, initial_value: '0' }
+  - { id: r_prev_bytes, type: uint32_t, initial_value: '0' }
+  - { id: r_ok_s,   type: float, initial_value: 'NAN' }
+  - { id: r_err_s,  type: float, initial_value: 'NAN' }
+  - { id: r_junk_s, type: float, initial_value: 'NAN' }
+  - { id: r_junk_pct, type: float, initial_value: 'NAN' }
+  # --- Senden ---
+  - { id: tx_count,    type: uint32_t, initial_value: '0' }
+  - { id: tx_act,      type: uint32_t, initial_value: '0' }
+  - { id: tok_count,   type: uint32_t, initial_value: '0' }
+  - { id: tok_act,     type: uint32_t, initial_value: '0' }
+  - { id: last_tx_ms,  type: uint32_t, initial_value: '0' }
+  - { id: cnt_echo,    type: uint32_t, initial_value: '0' }
+  - { id: cnt_brake,   type: uint32_t, initial_value: '0' }
+  - { id: cnt_scan_rx, type: uint32_t, initial_value: '0' }
+  - { id: junk_win_ms, type: uint32_t, initial_value: '0' }
+  - { id: junk_win_n,  type: uint32_t, initial_value: '0' }
+  # --- eigene Lese-Anfragen ---
+  - { id: rd_state,      type: int,      initial_value: '0' }   # 0 frei, 1 warte ACK, 2 warte Antwort
+  - { id: rd_tx,         type: uint32_t, initial_value: '0' }
+  - { id: rd_seq,        type: uint16_t, initial_value: '0x1000' }
+  - { id: rd_ms,         type: uint32_t, initial_value: '0' }
+  - { id: rd_ok,         type: uint32_t, initial_value: '0' }
+  - { id: rd_idx,        type: int,      initial_value: '0' }
+  - { id: rd_cur_fc,     type: int,      initial_value: '0' }
+  - { id: rd_cur_start,  type: int,      initial_value: '0' }
+  - { id: rd_cur_qty,    type: int,      initial_value: '0' }
+  - { id: rd_cur_seq,    type: int,      initial_value: '-1' }
+  - { id: rd_last_ok_ms, type: uint32_t, initial_value: '0' }
+  - { id: dump_until,    type: uint32_t, initial_value: '0' }
+  # --- welche Registerblöcke fragt das Display ab? (FC<<24 | Start<<12 | Anzahl) ---
+  - { id: seen_blocks, type: 'std::vector<uint32_t>', initial_value: 'std::vector<uint32_t>()' }
+
+# =====================================================================
+#  pLAN-Empfang + Protokoll
+# =====================================================================
+uart:
+  id: plan_uart
+  rx_pin: GPIO21           # nur Empfang – Senden über RMT an GPIO22
+  baud_rate: 62500
+  data_bits: 8
+  parity: EVEN
+  stop_bits: 1
+  rx_buffer_size: 1024
+  debug:
+    direction: RX
+    dummy_receiver: true
+    after:
+      timeout: 1ms
+    sequence:
+      - lambda: |-
+          if (id(log_bytes).state)
+            UARTDebug::log_hex(direction, bytes, ' ');
+          id(cnt_bytes) += bytes.size();
+          id(last_rx_ms) = millis();
+          static std::vector<uint8_t> buf;
+          buf.insert(buf.end(), bytes.begin(), bytes.end());
+          if (buf.size() > 800) buf.erase(buf.begin(), buf.end() - 400);
+
+          auto crc16 = [](const uint8_t *d, size_t n) -> uint16_t {
+            uint16_t crc = 0xFFFF;
+            for (size_t i = 0; i < n; i++) {
+              crc ^= d[i];
+              for (int b = 0; b < 8; b++)
+                crc = (crc & 1) ? (crc >> 1) ^ 0xA001 : (crc >> 1);
+            }
+            return crc;
+          };
+          auto hexs = [](const uint8_t *d, size_t n) -> std::string {
+            std::string s; char t[4];
+            for (size_t i = 0; i < n; i++) { snprintf(t, sizeof(t), "%02X ", d[i]); s += t; }
+            return s;
+          };
+          // Rahmen bitgenau senden: Start(0) 8 Daten (LSB zuerst) 9.Bit Stop(1)
+          auto send9 = [](const uint8_t *p, size_t n) {
+            std::vector<uint8_t> bits;
+            bits.reserve(n * 11);
+            for (size_t k = 0; k < n; k++) {
+              bits.push_back(0);
+              for (int b = 0; b < 8; b++) bits.push_back((p[k] >> b) & 1);
+              uint8_t ninth = id(addr_mark).state ? (k == 0 ? 1 : 0)
+                                                  : (uint8_t) __builtin_parity((unsigned) p[k]);
+              bits.push_back(ninth);
+              bits.push_back(1);
+            }
+            auto call = id(plan_tx).transmit();
+            auto *d = call.get_data();
+            d->reset();
+            d->set_carrier_frequency(0);
+            size_t i = 0;
+            while (i < bits.size()) {
+              uint8_t lv = bits[i];
+              size_t j = i;
+              while (j < bits.size() && bits[j] == lv) j++;
+              uint32_t us = (uint32_t) (j - i) * 16;   // 62 500 Baud = 16 µs/Bit
+              if (lv == 0) d->mark(us); else d->space(us);
+              i = j;
+            }
+            call.perform();
+          };
+          // Störungen zählen und ggf. Senden abbrechen
+          auto junk_brake = [](const char *what) {
+            if (millis() - id(junk_win_ms) > 1000) { id(junk_win_ms) = millis(); id(junk_win_n) = 0; }
+            id(junk_win_n)++;
+            if (id(plan_send).state && id(junk_win_n) >= (uint32_t) id(junk_limit).state &&
+                millis() - id(last_tx_ms) < 1000) {
+              id(plan_send).turn_off(); id(cnt_brake)++;
+              ESP_LOGE("send", "NOTBREMSE: %u %s in 1 s", (unsigned) id(junk_win_n), what);
+            }
+          };
+
+          while (buf.size() >= 4) {
+            uint8_t typ = buf[1];
+            size_t len = 0;
+            if (typ == 0x01 || typ == 0x03) len = 4;          // Token / ACK
+            else if (typ == 0x02) len = 12;                   // Knotentabelle
+            else if (typ == 0x52) len = 14;                   // Identifikation
+            else if (typ == 0x6E) {                           // Modbus over pLAN
+              len = ((size_t) buf[2] << 8) | buf[3];
+              if (len < 12 || len > 300) { id(cnt_junk)++; buf.erase(buf.begin()); continue; }
+            } else {
+              id(cnt_junk)++;
+              junk_brake("Störbytes");
+              buf.erase(buf.begin());
+              continue;
+            }
+            if (buf.size() < len) break;
+
+            const uint8_t *f = buf.data();
+            bool ok = true;
+            if (len == 4 || len == 12) {
+              uint8_t s = 0;
+              for (size_t i = 0; i < len; i++) s += f[i];
+              ok = (s == 0xFF);
+            } else if (typ == 0x6E) {
+              ok = crc16(f, len - 2) == (uint16_t) (f[len - 2] | (f[len - 1] << 8));
+            }
+            if (!ok) {
+              id(cnt_err)++;
+              junk_brake("Fehler/Störbytes");
+              buf.erase(buf.begin());
+              continue;
+            }
+
+            id(cnt_ok)++;
+            id(last_ok_ms) = millis();
+            if (id(log_raw).state || (int32_t) (id(dump_until) - millis()) > 0)
+              ESP_LOGI("plan", "%6u %s", (unsigned) (millis() % 1000000), hexs(f, len).c_str());
+
+            // ======================= SENDEN =======================
+            {
+              const uint8_t MY = ${my_addr};
+              uint8_t src = (typ == 0x6E) ? f[4] : f[2];
+
+              if (src == MY && typ != 0x6E) {
+                id(cnt_echo)++;
+                ESP_LOGI("send", "Echo OK: %s", hexs(f, len).c_str());
+              }
+
+              // Suchlauf des Reglers (FF FF FF FF)
+              if (typ == 0x02 && f[3] == 0xFF && f[4] == 0xFF && f[5] == 0xFF && f[6] == 0xFF) {
+                id(cnt_scan_rx)++;
+                ESP_LOGW("send", "Regler-Suchlauf: %s", hexs(f, len).c_str());
+                if (id(rd_state) != 0) {
+                  ESP_LOGE("send", "Suchlauf während eigener Abfrage (Zustand %d) -> Selbst lesen AUS", id(rd_state));
+                  id(rd_state) = 0;
+                  id(read_test).turn_off();
+                }
+                if (id(plan_send).state && id(brake_on_scan).state &&
+                    id(last_tx_ms) != 0 && millis() - id(last_tx_ms) < 3000) {
+                  id(plan_send).turn_off();
+                  id(cnt_brake)++;
+                  ESP_LOGE("send", "NOTBREMSE: Regler im Suchlauf -> Senden AUS");
+                }
+              }
+
+              // eigene Abfrage hängt -> zurücksetzen
+              if (id(rd_state) != 0 && millis() - id(rd_ms) > 500) {
+                ESP_LOGW("send", "Lese-Anfrage %u: Zeitüberschreitung in Zustand %d",
+                         (unsigned) id(rd_tx), id(rd_state));
+                id(rd_state) = 0;
+              }
+
+              if (id(plan_send).state && src == 0x01 && f[0] == MY) {
+                if (typ == 0x02 && id(tx_act) < (uint32_t) id(max_replies).state) {
+                  // Knotentabelle spiegeln (optional mit eigenem Bit)
+                  uint8_t r[12];
+                  r[0] = 0x01; r[1] = 0x02; r[2] = MY;
+                  for (int i = 3; i <= 10; i++) r[i] = f[i];
+                  if (id(own_bit).state) {
+                    const int n = MY - 1;
+                    r[6 - n / 8] |= (uint8_t) (1u << (n % 8));
+                  }
+                  uint8_t sum = 0;
+                  for (int i = 0; i < 11; i++) sum += r[i];
+                  r[11] = 0xFF - sum;
+                  uint32_t t_rx = id(last_rx_ms);
+                  if (id(reply_delay).state > 0) delayMicroseconds((uint32_t) id(reply_delay).state);
+                  send9(r, 12);
+                  id(tx_count)++; id(tx_act)++; id(last_tx_ms) = millis();
+                  ESP_LOGW("send", "Tabelle gespiegelt (%u) nach %u ms: %s", (unsigned) id(tx_act),
+                           (unsigned) (id(last_tx_ms) - t_rx), hexs(r, 12).c_str());
+                } else if (typ == 0x01 && id(read_test).state && id(rd_state) == 0 &&
+                           (id(rd_tx) == 0 || millis() - id(rd_ms) >= (uint32_t) id(rd_interval).state)) {
+                  // Token erhalten: EINE Anfrage aus der Abfrageliste { FC, Start, Anzahl }
+                  static const uint16_t BLK[][3] = {
+                    {3, 187, 31},    // Reg 187..217: Fühler, Drücke, Lüfter, Pumpe, Kompressor, EVD, Modus, Status
+                    {3,   1, 27},    // Reg 1..27: Sollwerte, Differenzen, Parameter
+                    {2,   0, 248},   // Discrete Inputs 0..247: Zustände, Ausgänge, Alarme
+                  };
+                  const int NBLK = sizeof(BLK) / sizeof(BLK[0]);
+                  int bi = id(rd_idx) % NBLK;
+                  id(rd_idx) = (bi + 1) % NBLK;
+                  uint8_t q[15] = {0x01, 0x6E, 0x00, 0x0F, MY,
+                                   0x01, (uint8_t) BLK[bi][0],
+                                   (uint8_t) (BLK[bi][1] >> 8), (uint8_t) (BLK[bi][1] & 0xFF),
+                                   (uint8_t) (BLK[bi][2] >> 8), (uint8_t) (BLK[bi][2] & 0xFF),
+                                   0, 0, 0, 0};
+                  uint16_t sq = id(rd_seq)++;
+                  q[11] = sq >> 8; q[12] = sq & 0xFF;
+                  uint16_t c = crc16(q, 13);
+                  q[13] = c & 0xFF; q[14] = c >> 8;
+                  send9(q, 15);
+                  id(tx_count)++; id(last_tx_ms) = millis();
+                  id(rd_state) = 1; id(rd_ms) = millis(); id(rd_tx)++;
+                  id(rd_cur_fc) = BLK[bi][0]; id(rd_cur_start) = BLK[bi][1];
+                  id(rd_cur_qty) = BLK[bi][2]; id(rd_cur_seq) = sq;
+                  if (id(rd_tx) <= 3)
+                    ESP_LOGW("send", "Token -> ANFRAGE %u (FC%d Start %d Anz. %d): %s", (unsigned) id(rd_tx),
+                             BLK[bi][0], BLK[bi][1], BLK[bi][2], hexs(q, 15).c_str());
+                } else if (typ == 0x01 && id(give_token).state) {
+                  // Token sofort zurückgeben
+                  uint8_t r[4] = {0x01, 0x01, MY, 0};
+                  r[3] = 0xFF - (uint8_t) (r[0] + r[1] + r[2]);
+                  if (id(reply_delay).state > 0) delayMicroseconds((uint32_t) id(reply_delay).state);
+                  send9(r, 4);
+                  id(tx_count)++; id(tok_count)++; id(tok_act)++; id(last_tx_ms) = millis();
+                  if (id(tok_act) <= 5)
+                    ESP_LOGW("send", "Token zurückgegeben (%u): %s", (unsigned) id(tok_act), hexs(r, 4).c_str());
+                } else if (typ == 0x6E) {
+                  // Antwort des Reglers auf unsere Anfrage
+                  id(rd_state) = 0;
+                  if (id(send_ack).state) {
+                    uint8_t a[4] = {0x01, 0x03, MY, 0};
+                    a[3] = 0xFF - (uint8_t) (a[0] + a[1] + a[2]);
+                    send9(a, 4);
+                    id(tx_count)++; id(last_tx_ms) = millis();
+                  }
+                  const uint8_t *pd = f + 5;
+                  int plen = (int) len - 9;
+                  int seq = (f[len - 4] << 8) | f[len - 3];
+                  bool passt = plen >= 3 && pd[0] == 0x00 && pd[1] == id(rd_cur_fc) && seq == id(rd_cur_seq);
+                  if (passt) {
+                    uint8_t bc = pd[2];
+                    if (3 + bc <= plen) {
+                      int st = id(rd_cur_start);
+                      if (pd[1] == 3) {
+                        for (int i = 0; i < bc / 2; i++) {
+                          int r = st + i;
+                          if (r < (int) id(hreg).size())
+                            id(hreg)[r] = (int16_t) ((pd[3 + 2 * i] << 8) | pd[4 + 2 * i]);
+                        }
+                      } else if (pd[1] == 2 || pd[1] == 1) {
+                        auto &arr = (pd[1] == 2) ? id(dinp) : id(coil);
+                        for (int i = 0; i < id(rd_cur_qty) && i / 8 < bc; i++) {
+                          int a = st + i;
+                          if (a < (int) arr.size()) arr[a] = (pd[3 + i / 8] >> (i % 8)) & 1;
+                        }
+                      }
+                      id(rd_ok)++;
+                      id(rd_last_ok_ms) = millis();
+                    }
+                  }
+                  if (id(rd_ok) <= 3 || !passt) {
+                    std::string hx = len <= 24 ? hexs(f, len) : hexs(f, 12) + "...";
+                    ESP_LOGW("send", "ANTWORT %s nach %u ms (FC%d Start %d, %d Byte): %s",
+                             passt ? "OK" : "PASST NICHT", (unsigned) (millis() - id(rd_ms)),
+                             id(rd_cur_fc), id(rd_cur_start), (int) len, hx.c_str());
+                  }
+                } else if (typ == 0x03) {
+                  // Regler quittiert unsere Anfrage -> Token zurück, dann kommt die Antwort
+                  if (id(rd_state) == 1) {
+                    uint8_t r[4] = {0x01, 0x01, MY, 0};
+                    r[3] = 0xFF - (uint8_t) (r[0] + r[1] + r[2]);
+                    send9(r, 4);
+                    id(tx_count)++; id(tok_count)++; id(last_tx_ms) = millis();
+                    id(rd_state) = 2;
+                  } else {
+                    ESP_LOGW("send", "ACK an uns (unerwartet): %s", hexs(f, len).c_str());
+                  }
+                } else if (typ == 0x02) {
+                  ESP_LOGW("send", "An uns (nicht beantwortet, Limit): %s", hexs(f, len).c_str());
+                } else {
+                  ESP_LOGW("send", "An uns (sonstiges): %s", hexs(f, len).c_str());
+                }
+              }
+            }
+            // ======================================================
+
+            // ================ MITHÖREN / DEKODIEREN ================
+            if (typ == 0x6E) {
+              const uint8_t *pdu = f + 5;          // [unit][fc]...
+              size_t plen = len - 9;               // ohne Kopf(5) + seq(2) + crc(2)
+              uint16_t seq = (f[len - 4] << 8) | f[len - 3];
+              if (plen >= 2) {
+                uint8_t fc = pdu[1];
+                if (pdu[0] == 0x01 && plen >= 6 && fc >= 1 && fc <= 4) {
+                  // Anfrage des Displays merken
+                  id(req_seq) = seq;
+                  id(req_fc) = fc;
+                  id(req_start) = (pdu[2] << 8) | pdu[3];
+                  id(req_qty) = (pdu[4] << 8) | pdu[5];
+                  // Abfrageblock merken (für "pLAN Abfrageblöcke")
+                  uint32_t key = ((uint32_t) fc << 24) | ((uint32_t) (id(req_start) & 0xFFF) << 12) |
+                                 (uint32_t) (id(req_qty) & 0xFFF);
+                  auto &sb = id(seen_blocks);
+                  bool neu = true;
+                  for (auto k : sb) if (k == key) { neu = false; break; }
+                  if (neu && sb.size() < 40) {
+                    sb.push_back(key);
+                    ESP_LOGI("plan", "Neuer Abfrageblock: FC%u Start %d Anzahl %d", fc, id(req_start), id(req_qty));
+                  }
+                } else if (pdu[0] == 0x01 && fc == 0x06 && plen >= 6) {
+                  uint16_t r = (pdu[2] << 8) | pdu[3];
+                  int16_t v = (int16_t) ((pdu[4] << 8) | pdu[5]);
+                  ESP_LOGI("plan", "Display schreibt Reg %u = %d", r, v);
+                  if (r < id(hreg).size()) id(hreg)[r] = v;
+                } else if (pdu[0] == 0x00 && plen >= 3 && seq == id(req_seq) && fc == id(req_fc)) {
+                  // Antwort des Reglers auf die gemerkte Anfrage
+                  uint8_t bc = pdu[2];
+                  if (3u + bc <= plen) {
+                    if (fc == 3) {
+                      for (int i = 0; i < bc / 2; i++) {
+                        int r = id(req_start) + i;
+                        if (r < (int) id(hreg).size())
+                          id(hreg)[r] = (int16_t) ((pdu[3 + 2 * i] << 8) | pdu[4 + 2 * i]);
+                      }
+                    } else if (fc == 1 || fc == 2) {
+                      auto &arr = (fc == 2) ? id(dinp) : id(coil);
+                      for (int i = 0; i < id(req_qty) && i / 8 < bc; i++) {
+                        int a = id(req_start) + i;
+                        if (a < (int) arr.size()) arr[a] = (pdu[3 + i / 8] >> (i % 8)) & 1;
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            buf.erase(buf.begin(), buf.begin() + len);
+          }
+
+# Senden über RMT (bitgenau inkl. 9. Bit); inverted: Ruhepegel HIGH, "mark" = LOW
+remote_transmitter:
+  id: plan_tx
+  pin:
+    number: GPIO22
+    inverted: true
+  carrier_duty_percent: 100%
+
+# =====================================================================
+#  Schalter / Tasten / Einstellungen
+# =====================================================================
+switch:
+  # --- T-CAN485 Steuerpins (laut LILYGO alle EIN) ---
+  - platform: gpio
+    pin: GPIO16
+    id: rs485_5v
+    name: "RS485 5V-Boost (GPIO16)"
+    entity_category: config
+    restore_mode: ALWAYS_ON
+  - platform: gpio
+    pin: GPIO17
+    id: rs485_en
+    name: "RS485 EN (GPIO17)"
+    entity_category: config
+    restore_mode: ALWAYS_OFF      # wird in on_boot verzögert eingeschaltet
+  - platform: gpio
+    pin: GPIO19
+    id: rs485_se
+    name: "RS485 SE (GPIO19)"
+    entity_category: config
+    restore_mode: ALWAYS_OFF      # wird in on_boot verzögert eingeschaltet
+
+  # --- Senden ---
+  - platform: template
+    id: plan_send
+    name: "pLAN senden (Test)"
+    icon: mdi:alert-octagon
+    entity_category: config
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+    on_turn_on:
+      - lambda: 'id(tx_act) = 0; id(tok_act) = 0; id(rd_state) = 0; id(rd_tx) = 0;'
+      - if:
+          condition:
+            switch.is_on: continuous
+          then:
+            - logger.log: { level: WARN, tag: send, format: "pLAN aktiv – DAUERBETRIEB" }
+          else:
+            - logger.log: { level: WARN, tag: send, format: "Senden EIN (max. 30 s)" }
+            - script.execute: send_auto_off
+    on_turn_off:
+      - logger.log: { level: WARN, tag: send, format: "Senden AUS" }
+      - script.stop: send_auto_off
+  - platform: template
+    id: continuous
+    name: "Dauerbetrieb (ohne 30-s-Abschaltung)"
+    icon: mdi:infinity
+    entity_category: config
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+  - platform: template
+    id: read_test
+    name: "Selbst lesen (Register-Abfrage)"
+    entity_category: config
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+  - platform: template
+    id: give_token
+    name: "Token zurückgeben"
+    entity_category: config
+    optimistic: true
+    restore_mode: ALWAYS_ON
+  - platform: template
+    id: send_ack
+    name: "Antworten quittieren (ACK)"
+    entity_category: config
+    optimistic: true
+    restore_mode: ALWAYS_ON
+  - platform: template
+    id: own_bit
+    name: "Eigene Adresse in Tabelle eintragen"
+    entity_category: config
+    optimistic: true
+    restore_mode: ALWAYS_ON
+  - platform: template
+    id: addr_mark
+    name: "Adressbit-Modus (9. Bit)"
+    entity_category: config
+    optimistic: true
+    restore_mode: ALWAYS_ON
+  - platform: template
+    id: brake_on_scan
+    name: "Notbremse bei Suchlauf"
+    entity_category: config
+    optimistic: true
+    restore_mode: ALWAYS_ON
+
+  # --- Diagnose / Anzeige ---
+  - platform: template
+    id: log_bytes
+    name: "Empfangene Bytes loggen"
+    entity_category: config
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+  - platform: template
+    id: log_raw
+    name: "Rohdaten loggen"
+    entity_category: config
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+  - platform: template
+    id: led_status
+    name: "LED als Statusanzeige"
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+
+button:
+  - platform: restart
+    name: "Neustart"
+  - platform: template
+    name: "Bus 1 s mitschneiden"
+    icon: mdi:record-rec
+    entity_category: config
+    on_press:
+      - lambda: 'id(dump_until) = millis() + 1000; ESP_LOGW("plan", "--- Mitschnitt 1 s ---");'
+  - platform: template
+    name: "Zähler zurücksetzen"
+    icon: mdi:counter
+    entity_category: config
+    on_press:
+      - lambda: |-
+          id(cnt_bytes) = 0; id(cnt_ok) = 0; id(cnt_err) = 0; id(cnt_junk) = 0; id(cnt_scan_rx) = 0;
+          id(r_prev_bytes) = 0; id(r_prev_ok) = 0; id(r_prev_err) = 0; id(r_prev_junk) = 0;
+          ESP_LOGI("plan", "Zähler zurückgesetzt");
+
+script:
+  - id: send_auto_off
+    mode: restart
+    then:
+      - delay: 30s
+      - switch.turn_off: plan_send
+
+number:
+  - platform: template
+    id: junk_limit
+    name: "Notbremse ab Störbytes/s"
+    icon: mdi:car-brake-alert
+    entity_category: config
+    min_value: 3
+    max_value: 200
+    step: 1
+    initial_value: 60
+    optimistic: true
+    restore_value: true
+  - platform: template
+    id: rd_interval
+    name: "Abfrage-Abstand"
+    icon: mdi:timer-sync-outline
+    entity_category: config
+    unit_of_measurement: "ms"
+    min_value: 200
+    max_value: 10000
+    step: 100
+    initial_value: 1000
+    optimistic: true
+    restore_value: true
+  - platform: template
+    id: max_replies
+    name: "Max. Tabellen-Antworten"
+    icon: mdi:counter
+    entity_category: config
+    min_value: 1
+    max_value: 20
+    step: 1
+    initial_value: 6
+    optimistic: true
+    restore_value: false
+  - platform: template
+    id: reply_delay
+    name: "Antwortverzögerung"
+    icon: mdi:timer-outline
+    entity_category: config
+    unit_of_measurement: "µs"
+    min_value: 0
+    max_value: 5000
+    step: 250
+    initial_value: 0
+    optimistic: true
+    restore_value: false
+
+# RGB-LED (WS2812 an GPIO4)
+light:
+  - platform: esp32_rmt_led_strip
+    id: status_led
+    name: "Status-LED"
+    pin: GPIO4
+    num_leds: 1
+    chipset: WS2812
+    rgb_order: GRB
+    restore_mode: ALWAYS_OFF
+
+# =====================================================================
+#  Zyklische Aufgaben
+# =====================================================================
+interval:
+  # Notbremse: Bus > 500 ms still, während gesendet wird
+  - interval: 100ms
+    then:
+      - lambda: |-
+          if (id(plan_send).state && id(last_rx_ms) != 0 && millis() - id(last_rx_ms) > 500) {
+            id(plan_send).turn_off();
+            id(cnt_brake)++;
+            ESP_LOGE("send", "NOTBREMSE: Bus %u ms still -> Senden AUS",
+                     (unsigned) (millis() - id(last_rx_ms)));
+          }
+
+  # Raten der letzten 10 s
+  - interval: 10s
+    then:
+      - lambda: |-
+          uint32_t d_ok = id(cnt_ok) - id(r_prev_ok);
+          uint32_t d_err = id(cnt_err) - id(r_prev_err);
+          uint32_t d_junk = id(cnt_junk) - id(r_prev_junk);
+          uint32_t d_b = id(cnt_bytes) - id(r_prev_bytes);
+          id(r_prev_ok) = id(cnt_ok); id(r_prev_err) = id(cnt_err);
+          id(r_prev_junk) = id(cnt_junk); id(r_prev_bytes) = id(cnt_bytes);
+          id(r_ok_s) = d_ok / 10.0f;
+          id(r_err_s) = d_err / 10.0f;
+          id(r_junk_s) = d_junk / 10.0f;
+          id(r_junk_pct) = d_b > 0 ? 100.0f * d_junk / d_b : NAN;
+
+  # Status-LED: grün = Rahmen OK, orange = nur Störungen, rot = nichts, blau = keine HA-Verbindung
+  - interval: 2s
+    then:
+      - if:
+          condition:
+            switch.is_on: led_status
+          then:
+            - lambda: |-
+                bool bytes_neu = id(cnt_bytes) != id(led_prev_bytes);
+                id(led_prev_bytes) = id(cnt_bytes);
+                bool plan_ok = id(last_ok_ms) != 0 && (millis() - id(last_ok_ms)) < 10000;
+                int code;
+                float r, g, b;
+                if (!api::global_api_server->is_connected()) { code = 0; r = 0; g = 0;   b = 1; }
+                else if (plan_ok)                            { code = 1; r = 0; g = 1;   b = 0; }
+                else if (bytes_neu)                          { code = 2; r = 1; g = 0.4; b = 0; }
+                else                                         { code = 3; r = 1; g = 0;   b = 0; }
+                static int last_code = -1;
+                if (code == last_code && id(status_led).remote_values.is_on()) return;
+                last_code = code;
+                auto call = id(status_led).turn_on();
+                call.set_rgb(r, g, b);
+                call.set_brightness(0.25);
+                call.set_transition_length(0);
+                call.perform();
+
+# =====================================================================
+#  Binärsensoren
+# =====================================================================
+binary_sensor:
+  - platform: template
+    name: "pLAN Verbindung"
+    device_class: connectivity
+    entity_category: diagnostic
+    lambda: 'return id(last_ok_ms) != 0 && (millis() - id(last_ok_ms)) < 10000;'
+  - platform: template
+    name: "pLAN eigene Abfrage aktiv"
+    device_class: connectivity
+    entity_category: diagnostic
+    lambda: 'return id(rd_last_ok_ms) != 0 && (millis() - id(rd_last_ok_ms)) < 15000;'
+
+  # --- Zustände (Discrete Inputs) ---
+  - platform: template
+    name: "Einheit EIN"
+    lambda: 'auto v = id(dinp)[0]; if (v > 1) return {}; return v == 1;'
+  - platform: template
+    name: "Kompressor läuft"
+    device_class: running
+    lambda: 'auto v = id(dinp)[179]; if (v > 1) return {}; return v == 1;'
+  - platform: template
+    name: "Pumpe läuft"
+    device_class: running
+    lambda: 'auto v = id(dinp)[178]; if (v > 1) return {}; return v == 1;'
+  - platform: template
+    name: "Durchflussschalter (ID1)"
+    lambda: 'auto v = id(dinp)[1]; if (v > 1) return {}; return v == 1;'
+  - platform: template
+    name: "Fern-EIN/AUS Eingang (ID2)"
+    lambda: 'auto v = id(dinp)[2]; if (v > 1) return {}; return v == 1;'
+  - platform: template
+    name: "4-Wege-Ventil (Abtauen)"
+    lambda: 'auto v = id(dinp)[7]; if (v > 1) return {}; return v == 1;'
+  - platform: template
+    name: "Kurbelwannenheizung"
+    lambda: 'auto v = id(dinp)[10]; if (v > 1) return {}; return v == 1;'
+  - platform: template
+    name: "3-Wege-Ventil (Warmwasser)"
+    lambda: 'auto v = id(dinp)[11]; if (v > 1) return {}; return v == 1;'
+  - platform: template
+    name: "E-Heizung (DO9)"
+    lambda: 'auto v = id(dinp)[12]; if (v > 1) return {}; return v == 1;'
+  - platform: template
+    name: "Endpumpe (DO8)"
+    lambda: 'auto v = id(dinp)[183]; if (v > 1) return {}; return v == 1;'
+  - platform: template
+    name: "Modus Heizen"
+    lambda: 'auto v = id(dinp)[238]; if (v > 1) return {}; return v == 1;'
+  - platform: template
+    name: "Modus Warmwasser"
+    lambda: 'auto v = id(dinp)[239]; if (v > 1) return {}; return v == 1;'
+  - platform: template
+    name: "Alarm niedrige Überhitzung"
+    device_class: problem
+    lambda: 'auto v = id(dinp)[127]; if (v > 1) return {}; return v == 1;'
+  - platform: template
+    name: "Alarm LOP"
+    device_class: problem
+    lambda: 'auto v = id(dinp)[128]; if (v > 1) return {}; return v == 1;'
+
+# =====================================================================
+#  Sensoren
+# =====================================================================
+sensor:
+  # --- System ---
+  - platform: wifi_signal
+    name: "WLAN Signal"
+    update_interval: 60s
+    entity_category: diagnostic
+  - platform: uptime
+    name: "Laufzeit seit Neustart"
+    update_interval: 60s
+    entity_category: diagnostic
+
+  # --- Verbindungsqualität ---
+  - platform: template
+    name: "pLAN Rahmen OK pro s"
+    icon: mdi:check-network-outline
+    unit_of_measurement: "1/s"
+    state_class: measurement
+    entity_category: diagnostic
+    accuracy_decimals: 1
+    update_interval: 10s
+    lambda: 'return id(r_ok_s);'
+  - platform: template
+    name: "pLAN Rahmen fehlerhaft pro s"
+    icon: mdi:close-network-outline
+    unit_of_measurement: "1/s"
+    state_class: measurement
+    entity_category: diagnostic
+    accuracy_decimals: 1
+    update_interval: 10s
+    lambda: 'return id(r_err_s);'
+  - platform: template
+    name: "pLAN Störbytes pro s"
+    icon: mdi:flash-alert-outline
+    unit_of_measurement: "1/s"
+    state_class: measurement
+    entity_category: diagnostic
+    accuracy_decimals: 1
+    update_interval: 10s
+    lambda: 'return id(r_junk_s);'
+  - platform: template
+    name: "pLAN Störanteil"
+    icon: mdi:percent-outline
+    unit_of_measurement: "%"
+    state_class: measurement
+    entity_category: diagnostic
+    accuracy_decimals: 1
+    update_interval: 10s
+    lambda: 'return id(r_junk_pct);'
+
+  # --- Zähler gesamt ---
+  - platform: template
+    name: "pLAN Bytes empfangen"
+    entity_category: diagnostic
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: 10s
+    lambda: 'return id(cnt_bytes);'
+  - platform: template
+    name: "pLAN Rahmen OK"
+    entity_category: diagnostic
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: 'return id(cnt_ok);'
+  - platform: template
+    name: "pLAN Rahmen fehlerhaft"
+    entity_category: diagnostic
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: 'return id(cnt_err);'
+  - platform: template
+    name: "pLAN Störbytes"
+    entity_category: diagnostic
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: 'return id(cnt_junk);'
+  - platform: template
+    name: "Regler-Suchläufe"
+    entity_category: diagnostic
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: 5s
+    lambda: 'return id(cnt_scan_rx);'
+
+  # --- Zähler Senden ---
+  - platform: template
+    name: "Sende-Test: Rahmen gesendet"
+    entity_category: diagnostic
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: 5s
+    lambda: 'return id(tx_count);'
+  - platform: template
+    name: "Sende-Test: Token zurückgegeben"
+    entity_category: diagnostic
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: 5s
+    lambda: 'return id(tok_count);'
+  - platform: template
+    name: "Sende-Test: Echo OK"
+    entity_category: diagnostic
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: 5s
+    lambda: 'return id(cnt_echo);'
+  - platform: template
+    name: "Sende-Test: Notbremse"
+    entity_category: diagnostic
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: 5s
+    lambda: 'return id(cnt_brake);'
+  - platform: template
+    name: "Eigene Abfragen: Antworten"
+    icon: mdi:database-arrow-down
+    entity_category: diagnostic
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: 5s
+    lambda: 'return id(rd_ok);'
+
+  # --- Fühler B1–B9 (Reg 188–196, Wert/10) ---
+  - platform: template
+    name: "B1 Eintritt Rücklauf"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: 'auto v = id(hreg)[188]; return v == INT16_MIN ? NAN : v / 10.0f;'
+  - platform: template
+    name: "B2 Austritt Vorlauf"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: 'auto v = id(hreg)[189]; return v == INT16_MIN ? NAN : v / 10.0f;'
+  - platform: template
+    name: "B3 Außentemperatur"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: 'auto v = id(hreg)[190]; return v == INT16_MIN ? NAN : v / 10.0f;'
+  - platform: template
+    name: "B4 Heißgas"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: 'auto v = id(hreg)[191]; return v == INT16_MIN ? NAN : v / 10.0f;'
+  - platform: template
+    name: "B5 Sauggas"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: 'auto v = id(hreg)[192]; return v == INT16_MIN ? NAN : v / 10.0f;'
+  - platform: template
+    name: "B6 Hochdruck"
+    unit_of_measurement: "bar"
+    device_class: pressure
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: 'auto v = id(hreg)[193]; return v == INT16_MIN ? NAN : v / 10.0f;'
+  - platform: template
+    name: "B7 Niederdruck"
+    unit_of_measurement: "bar"
+    device_class: pressure
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: 'auto v = id(hreg)[194]; return v == INT16_MIN ? NAN : v / 10.0f;'
+  - platform: template
+    name: "B8 Warmwasser"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: 'auto v = id(hreg)[195]; return v == INT16_MIN ? NAN : v / 10.0f;'
+  - platform: template
+    name: "B9 Verdampfer"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: 'auto v = id(hreg)[196]; return v == INT16_MIN ? NAN : v / 10.0f;'
+
+  # --- Verdichter / Kältekreis ---
+  - platform: template
+    name: "Lüfter Ausgang Y1"
+    unit_of_measurement: "%"
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: 'auto v = id(hreg)[197]; return v == INT16_MIN ? NAN : v / 10.0f;'
+  - platform: template
+    name: "Pumpe Ausgang Y3"
+    unit_of_measurement: "%"
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: 'auto v = id(hreg)[198]; return v == INT16_MIN ? NAN : v / 10.0f;'
+  - platform: template
+    name: "Kompressor Anforderung"
+    unit_of_measurement: "%"
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: 'auto v = id(hreg)[203]; return v == INT16_MIN ? NAN : v / 10.0f;'
+  - platform: template
+    name: "Kompressor Drehzahl"
+    unit_of_measurement: "rps"
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: 'auto v = id(hreg)[205]; return v == INT16_MIN ? NAN : v / 10.0f;'
+  - platform: template
+    name: "Verdampfungstemperatur"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: 'auto v = id(hreg)[206]; return v == INT16_MIN ? NAN : v / 10.0f;'
+  - platform: template
+    name: "EEV1 Schritte"
+    unit_of_measurement: "stp"
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: 'auto v = id(hreg)[207]; return v == INT16_MIN ? NAN : (float) v;'
+  - platform: template
+    name: "Heißgas-Überhitzung"
+    unit_of_measurement: "K"
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: 'auto v = id(hreg)[208]; return v == INT16_MIN ? NAN : v / 10.0f;'
+  - platform: template
+    name: "EVD Schutzstatus"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: 'auto v = id(hreg)[210]; return v == INT16_MIN ? NAN : (float) v;'
+  - platform: template
+    name: "Saug-Überhitzung"
+    unit_of_measurement: "K"
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: 'auto v = id(hreg)[211]; return v == INT16_MIN ? NAN : v / 10.0f;'
+
+  # --- Regelung ---
+  - platform: template
+    name: "Betriebsart (CoolHeat_Mode)"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: 'auto v = id(hreg)[212]; return v == INT16_MIN ? NAN : (float) v;'
+  - platform: template
+    name: "Regeltemperatur (Ist, Reg 216)"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: 'auto v = id(hreg)[216]; return v == INT16_MIN ? NAN : v / 10.0f;'
+  - platform: template
+    name: "Einheit Status"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: 'auto v = id(hreg)[217]; return v == INT16_MIN ? NAN : (float) v;'
+
+  # --- Sollwerte / Parameter (Reg 1–7, Wert/10) ---
+  - platform: template
+    name: "Heizsollwert"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: 'auto v = id(hreg)[1]; return v == INT16_MIN ? NAN : v / 10.0f;'
+  - platform: template
+    name: "Kühlsollwert"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: 'auto v = id(hreg)[2]; return v == INT16_MIN ? NAN : v / 10.0f;'
+  - platform: template
+    name: "Warmwasser-Sollwert"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: 'auto v = id(hreg)[3]; return v == INT16_MIN ? NAN : v / 10.0f;'
+  - platform: template
+    name: "Einschalt-Differenz"
+    unit_of_measurement: "K"
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: 'auto v = id(hreg)[6]; return v == INT16_MIN ? NAN : v / 10.0f;'
+  - platform: template
+    name: "Abschalt-Differenz"
+    unit_of_measurement: "K"
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: 'auto v = id(hreg)[7]; return v == INT16_MIN ? NAN : v / 10.0f;'
+
+  # --- weitere Parameter (Reg 4–27, Display fragt sie zyklisch ab) ---
+  #  Kp/Ti/Td/Modus als Rohwert (Skalierung noch nicht bestätigt)
+  - platform: template
+    name: "WW Einschalt-Differenz"
+    unit_of_measurement: "K"
+    entity_category: diagnostic
+    accuracy_decimals: 1
+    update_interval: 60s
+    lambda: 'auto v = id(hreg)[4]; return v == INT16_MIN ? NAN : v / 10.0f;'
+  - platform: template
+    name: "WW Abschalt-Differenz"
+    unit_of_measurement: "K"
+    entity_category: diagnostic
+    accuracy_decimals: 1
+    update_interval: 60s
+    lambda: 'auto v = id(hreg)[5]; return v == INT16_MIN ? NAN : v / 10.0f;'
+  - platform: template
+    name: "Regler Kp (Reg 8, roh)"
+    icon: mdi:tune-variant
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: 'auto v = id(hreg)[8]; return v == INT16_MIN ? NAN : (float) v;'
+  - platform: template
+    name: "Regler Ti (Reg 9, roh)"
+    icon: mdi:tune-variant
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: 'auto v = id(hreg)[9]; return v == INT16_MIN ? NAN : (float) (uint16_t) v;'
+  - platform: template
+    name: "Regler Td (Reg 10, roh)"
+    icon: mdi:tune-variant
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: 'auto v = id(hreg)[10]; return v == INT16_MIN ? NAN : (float) (uint16_t) v;'
+  - platform: template
+    name: "Pumpenmodus (Reg 11, roh)"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: 'auto v = id(hreg)[11]; return v == INT16_MIN ? NAN : (float) v;'
+  - platform: template
+    name: "Lüftermodus (Reg 12, roh)"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: 'auto v = id(hreg)[12]; return v == INT16_MIN ? NAN : (float) v;'
+  - platform: template
+    name: "Zusatzheizung Verzögerung (Reg 13, roh)"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: 'auto v = id(hreg)[13]; return v == INT16_MIN ? NAN : (float) v;'
+  - platform: template
+    name: "Zusatzheizung ab Außentemp. (Reg 14)"
+    unit_of_measurement: "°C"
+    entity_category: diagnostic
+    accuracy_decimals: 1
+    update_interval: 60s
+    lambda: 'auto v = id(hreg)[14]; return v == INT16_MIN ? NAN : v / 10.0f;'
+  - platform: template
+    name: "Pumpe Delta-T Sollwert"
+    unit_of_measurement: "K"
+    entity_category: diagnostic
+    accuracy_decimals: 1
+    update_interval: 60s
+    lambda: 'auto v = id(hreg)[15]; return v == INT16_MIN ? NAN : v / 10.0f;'
+  - platform: template
+    name: "Kompressor Startdrehzahl"
+    unit_of_measurement: "rps"
+    entity_category: diagnostic
+    accuracy_decimals: 1
+    update_interval: 60s
+    lambda: 'auto v = id(hreg)[18]; return v == INT16_MIN ? NAN : v / 10.0f;'
+  - platform: template
+    name: "Kompressor Max-Drehzahl (Custom)"
+    unit_of_measurement: "rps"
+    entity_category: diagnostic
+    accuracy_decimals: 1
+    update_interval: 60s
+    lambda: 'auto v = id(hreg)[19]; return v == INT16_MIN ? NAN : v / 10.0f;'
+  - platform: template
+    name: "Kompressor Min-Drehzahl (Custom)"
+    unit_of_measurement: "rps"
+    entity_category: diagnostic
+    accuracy_decimals: 1
+    update_interval: 60s
+    lambda: 'auto v = id(hreg)[20]; return v == INT16_MIN ? NAN : v / 10.0f;'
+  - platform: template
+    name: "Regelfühler Auswahl (Reg 27, roh)"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: 'auto v = id(hreg)[27]; return v == INT16_MIN ? NAN : (float) v;'
+
+  # --- Kompressor/Inverter (nur wenn das Display sie abfragt) ---
+  - platform: template
+    name: "Kompressor Soll-Drehzahl an Inverter"
+    unit_of_measurement: "rps"
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: 'auto v = id(hreg)[204]; return v == INT16_MIN ? NAN : v / 10.0f;'
+  - platform: template
+    name: "Inverter Leistung (Reg 333, roh)"
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: 'auto v = id(hreg)[333]; return v == INT16_MIN ? NAN : (float) v;'
+  - platform: template
+    name: "Inverter Spannung (Reg 334, roh)"
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: 'auto v = id(hreg)[334]; return v == INT16_MIN ? NAN : (float) (uint16_t) v;'
+  - platform: template
+    name: "Inverter Strom (Reg 335, roh)"
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: 'auto v = id(hreg)[335]; return v == INT16_MIN ? NAN : (float) v;'
+
+  # --- Aktiver Sollwert / ECO-Heizkurve ---
+  #  Reg 439 = wirksamer Sollwert aus der ECO-Kurve (bestätigt 28.11.2026).
+  #  Kurve und 439 kommen nur, wenn die Display-Seite offen ist oder das
+  #  Board sie selbst abfragt.
+  - platform: template
+    name: "Aktiver Sollwert (Reg 439)"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: 'auto v = id(hreg)[439]; return v == INT16_MIN ? NAN : v / 10.0f;'
+  - platform: template
+    name: "ECO-Kurve Heizen X1"
+    unit_of_measurement: "°C"
+    entity_category: diagnostic
+    accuracy_decimals: 1
+    update_interval: 60s
+    lambda: 'auto v = id(hreg)[280]; return v == INT16_MIN ? NAN : v / 10.0f;'
+  - platform: template
+    name: "ECO-Kurve Heizen X2"
+    unit_of_measurement: "°C"
+    entity_category: diagnostic
+    accuracy_decimals: 1
+    update_interval: 60s
+    lambda: 'auto v = id(hreg)[281]; return v == INT16_MIN ? NAN : v / 10.0f;'
+  - platform: template
+    name: "ECO-Kurve Heizen X3"
+    unit_of_measurement: "°C"
+    entity_category: diagnostic
+    accuracy_decimals: 1
+    update_interval: 60s
+    lambda: 'auto v = id(hreg)[282]; return v == INT16_MIN ? NAN : v / 10.0f;'
+  - platform: template
+    name: "ECO-Kurve Heizen X4"
+    unit_of_measurement: "°C"
+    entity_category: diagnostic
+    accuracy_decimals: 1
+    update_interval: 60s
+    lambda: 'auto v = id(hreg)[283]; return v == INT16_MIN ? NAN : v / 10.0f;'
+  - platform: template
+    name: "ECO-Kurve Heizen Y1"
+    unit_of_measurement: "°C"
+    entity_category: diagnostic
+    accuracy_decimals: 1
+    update_interval: 60s
+    lambda: 'auto v = id(hreg)[291]; return v == INT16_MIN ? NAN : v / 10.0f;'
+  - platform: template
+    name: "ECO-Kurve Heizen Y2"
+    unit_of_measurement: "°C"
+    entity_category: diagnostic
+    accuracy_decimals: 1
+    update_interval: 60s
+    lambda: 'auto v = id(hreg)[292]; return v == INT16_MIN ? NAN : v / 10.0f;'
+  - platform: template
+    name: "ECO-Kurve Heizen Y3"
+    unit_of_measurement: "°C"
+    entity_category: diagnostic
+    accuracy_decimals: 1
+    update_interval: 60s
+    lambda: 'auto v = id(hreg)[293]; return v == INT16_MIN ? NAN : v / 10.0f;'
+  - platform: template
+    name: "ECO-Kurve Heizen Y4"
+    unit_of_measurement: "°C"
+    entity_category: diagnostic
+    accuracy_decimals: 1
+    update_interval: 60s
+    lambda: 'auto v = id(hreg)[337]; return v == INT16_MIN ? NAN : v / 10.0f;'
+
+text_sensor:
+  # Welche Registerblöcke das Display abfragt (zeigt, was mitgelesen werden kann)
+  - platform: template
+    name: "pLAN Abfrageblöcke"
+    icon: mdi:format-list-numbered
+    entity_category: diagnostic
+    update_interval: 60s
+    lambda: |-
+      std::string s;
+      char t[32];
+      for (auto k : id(seen_blocks)) {
+        int fc = k >> 24, st = (k >> 12) & 0xFFF, n = k & 0xFFF;
+        snprintf(t, sizeof(t), "FC%d:%d-%d ", fc, st, st + n - 1);
+        if (s.size() + strlen(t) > 250) break;
+        s += t;
+      }
+      return s.empty() ? std::string("noch keine") : s;
