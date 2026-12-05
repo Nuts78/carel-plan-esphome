@@ -1,5 +1,15 @@
 # Carel-Wärmepumpe über pLAN mit ESP32/ESPHome in Home Assistant
 
+> **English summary:** Integrate a heat pump with a **Carel c.pCO mini** controller and pGDx touch display into **Home Assistant** via the **pLAN** display bus using an ESP32 and **ESPHome** – no Modbus/BMS port or vendor gateway needed.
+>
+> - **Listen-only** (any ESP32 + RS485 module): all values the display shows – temperatures B1–B9, pressures, compressor speed and demand, setpoints, states, alarms.
+> - **Read and write** (LILYGO T-CAN485): the ESP joins the bus as node 0x10 and sends its own Modbus requests (FC03/FC02 reads, FC06 writes with read-back).
+> - Key facts: 62 500 baud, 8 data bits + 9th bit + 1 stop. **The 9th bit is an address mark** (1 only on the first byte of a frame), not parity – sending with 8E1 fails. Frames: token/ACK `[dst][01|03][src][chk]`, node table `[dst] 02 [src] [mask×4] 00×4 [chk]`, data = Modbus PDU wrapped as `[dst] 6E [len] [src] [PDU] [seq] [CRC16]`. Controller 0x01, display 0x20. Register = Carel variable tag − 400000.
+> - To join: reply to the controller's node-table invitation with **your own bit set**, then return the token after each request.
+> - Use a **single ground star point** at the display terminal, otherwise inverter noise corrupts the bus at high compressor speeds.
+>
+> Tested on a Firevision FV10EVI R32 monoblock (Chinese OEM, similar to SPRSUN/ThermoFLUX units with Carel controllers). Full documentation below is in German – questions and reports for other units are welcome as issues.
+
 Wärmepumpen mit **Carel c.pCO mini** und Touch-Display lassen sich über die Display-Leitung (pLAN) in Home Assistant einbinden. Ein ESP32 mit RS485-Modul hängt parallel an der Leitung zwischen Regler und Display:
 
 - **Mithören** ist rückwirkungsfrei und liefert alle Werte, die das Display abfragt.
